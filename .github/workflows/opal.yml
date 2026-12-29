@@ -1,0 +1,263 @@
+name: Opal 25.12
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/opal.yml']
+permissions:
+  contents: read
+concurrency:
+  group: opal-sft1200
+  cancel-in-progress: false
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOARD_REV: '6c152cd27c35d8375a594bbbd3caf2bc137a791f'
+      PW_REV: 'e32f9c4320fb316afb6c32cef9b5882f667a67f1'
+      DEPS_REV: 'dbfcde844f84613eb6af24fbc4d59623bb5cbd6b'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Prepare ephemeral Linux builder
+        run: |
+          set -euo pipefail
+          mkdir -p reports sources
+          df -h .
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]] && (( $(df -BG --output=avail . | tail -1 | tr -dc 0-9) < 36 )); then
+            sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          fi
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends build-essential binutils bison bzip2 clang cmake curl diffutils file flex g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev libtool make patch perl pkg-config python3 python3-setuptools python3-pyelftools python3-venv rsync squashfs-tools subversion swig unzip wget xz-utils zlib1g-dev zstd libfuse-dev libgmp-dev libmpc-dev libmpfr-dev libyaml-dev qemu-user
+          awk 'BEGIN { a[1]=0; print asort(a) }'
+          df -h .
+          echo "JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - name: Fetch exact Opal and PassWall revisions
+        run: |
+          set -euo pipefail
+          fetch() {
+            local dir=$1 url=$2 rev=$3 ref=$4
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            for attempt in 1 2 3; do
+              if git -C "$dir" -c http.version=HTTP/1.1 fetch -q --no-tags --depth=1 "$url" "$ref"; then
+                git -C "$dir" checkout -q --detach FETCH_HEAD
+                test "$(git -C "$dir" rev-parse HEAD)" = "$rev" || { echo "Unexpected revision of $dir"; return 1; }
+                echo "$dir $url $rev" | tee -a reports/revisions.txt
+                return 0
+              fi
+              sleep $((attempt * 7))
+            done
+            return 1
+          }
+          fetch owrt https://codeberg.org/kjansik/openwrt-for-sft1200.git "$BOARD_REV" refs/tags/v8-sft1200-25.12
+          fetch sources/passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git "$DEPS_REV" "$DEPS_REV"
+          fetch sources/passwall_luci https://github.com/Openwrt-Passwall/openwrt-passwall.git "$PW_REV" "$PW_REV"
+          fetch sources/packages https://github.com/openwrt/packages.git 1a304c1a7031e356c97279c9a4a273f1710f08df 1a304c1a7031e356c97279c9a4a273f1710f08df
+          fetch sources/luci https://github.com/openwrt/luci.git e969939b49167516e219d465df8030d98d443d67 e969939b49167516e219d465df8030d98d443d67
+          fetch sources/routing https://github.com/openwrt/routing.git 48c808034414a2112cf9d5261a20a320e8d0d170 48c808034414a2112cf9d5261a20a320e8d0d170
+          grep -Fx 'PKG_VERSION:=26.12.26' sources/passwall_luci/luci-app-passwall/Makefile
+          grep -Fx 'PKG_VERSION:=26.12.22' sources/passwall_packages/xray-core/Makefile
+          test -f owrt/configs/sft1200-25.12.config
+          test ! -e owrt/bin/targets
+          test -d owrt/target/linux/siflower
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Cross-compile Xray and smoke-test under MIPS emulation
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --fail -L --retry 5 -o xray.tar.gz https://codeload.github.com/XTLS/Xray-core/tar.gz/v26.12.22
+          hash=$(sed -n 's/^PKG_HASH:=//p' sources/passwall_packages/xray-core/Makefile)
+          test "$hash" = afc60fed6a42fe60e9206ebf29a3137a84367ab7df68c9e99dee5acbd8e9152f
+          echo "$hash  xray.tar.gz" | sha256sum -c -
+          mkdir xsrc
+          tar -xzf xray.tar.gz --strip-components=1 -C xsrc
+          (cd xsrc && go version && GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w -buildid= -X github.com/xtls/xray-core/core.build=Opal' -o ../xray ./main)
+          file xray | tee reports/xray.txt
+          qemu-mipsel ./xray version | tee -a reports/xray.txt
+          grep -F '26.12.22' reports/xray.txt
+          cp xsrc/LICENSE reports/Xray-LICENSE.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          orig = Path('sources/passwall_packages/xray-core/Makefile')
+          m = orig.read_text()
+          m = m[:m.index('PKG_SOURCE:=')] + '''PKG_LICENSE:=MPL-2.0
+          PKG_BUILD_FLAGS:=no-mips16
+          include $(INCLUDE_DIR)/package.mk
+          define Package/xray-core
+            SECTION:=net
+            CATEGORY:=Network
+            TITLE:=Xray core for Opal
+            DEPENDS:=+ca-bundle
+          endef
+          define Build/Prepare
+          \t$(INSTALL_DIR) $(PKG_BUILD_DIR)
+          endef
+          define Build/Compile
+          endef
+          define Package/xray-core/install
+          \t$(INSTALL_DIR) $(1)/usr/bin
+          \t$(INSTALL_BIN) $(TOPDIR)/../xray $(1)/usr/bin/xray
+          endef
+          $(eval $(call BuildPackage,xray-core))
+          '''
+          orig.write_text(m)
+          PY
+      - name: Configure SiFlower SF19A2890 and check package selection
+        run: |
+          set -euo pipefail
+          cd owrt
+          for feed in passwall_packages passwall_luci packages luci routing; do
+            echo "src-link $feed $GITHUB_WORKSPACE/sources/$feed"
+          done > feeds.conf
+          ./scripts/feeds update -a > ../reports/feeds.log 2>&1 || { tail -80 ../reports/feeds.log; exit 1; }
+          ./scripts/feeds install -a >> ../reports/feeds.log 2>&1 || { tail -80 ../reports/feeds.log; exit 1; }
+          test -f package/feeds/passwall_packages/xray-core/Makefile
+          test -f package/feeds/passwall_luci/luci-app-passwall/Makefile
+          cat > ../reports/required.txt <<'NEED'
+          firewall4
+          kmod-nft-tproxy
+          kmod-nft-socket
+          kmod-nft-nat
+          kmod-nf-reject
+          kmod-nf-reject6
+          dnsmasq-full
+          ip-full
+          coreutils-timeout
+          luci-base
+          luci-mod-admin-full
+          luci-theme-bootstrap
+          luci-compat
+          luci-i18n-base-zh-cn
+          luci-app-passwall
+          luci-i18n-passwall-zh-cn
+          lyaml
+          chinadns-ng
+          dns2socks
+          tcping
+          ipt2socks
+          microsocks
+          xray-core
+          ca-bundle
+          unzip
+          kmod-sf_smac
+          wpad-basic-mbedtls
+          NEED
+          cp configs/sft1200-25.12.config .config
+          cat >> .config <<'CONF'
+          CONFIG_LUCI_LANG_zh_Hans=y
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq_full_dhcp=y
+          CONFIG_PACKAGE_dnsmasq_full_dhcpv6=y
+          CONFIG_PACKAGE_dnsmasq_full_nftset=y
+          CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y
+          # CONFIG_PACKAGE_luci-app-passwall_Iptables_Transparent_Proxy is not set
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin is not set
+          # CONFIG_SDK is not set
+          # CONFIG_IB is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL is not set
+          CONF
+          sed 's/^/CONFIG_PACKAGE_/;s/$/=y/' ../reports/required.txt >> .config
+          make defconfig 2>&1 | tee ../reports/defconfig.log
+          cp .config ../reports/resolved.config
+          grep -Fx 'CONFIG_TARGET_siflower_sf19a2890_DEVICE_glinet_gl-sft1200=y' .config
+          grep -Fx 'CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y' .config
+          if grep -q '^CONFIG_PACKAGE_dnsmasq=y' .config; then exit 1; fi
+          missing=0
+          while read -r pkg; do
+            grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Not selected: $pkg"; missing=1; }
+          done < ../reports/required.txt
+          test "$missing" = 0
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/zzzz-opal-local <<'FIRST'
+          #!/bin/sh
+          # Wired first boot. Do not distribute wireless or proxy credentials.
+          for radio in $(uci show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+            uci set "wireless.$radio.disabled=1"
+          done
+          uci commit wireless
+          uci -q set luci.main.lang='zh_cn' && uci commit luci
+          uci -q set firewall.@defaults[0].flow_offloading='0'
+          uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+          uci commit firewall
+          exit 0
+          FIRST
+          chmod 755 files/etc/uci-defaults/zzzz-opal-local
+      - name: Fetch build inputs
+        run: |
+          cd owrt
+          make -j8 download || make -j2 download V=s
+          df -h .
+      - name: Build firmware from source
+        run: |
+          set -euo pipefail
+          cd owrt
+          make -j"$JOBS" 2>&1 | tee ../reports/build.log || {
+            df -h .
+            make -j1 V=s > ../retry.log 2>&1 || { tail -n 180 ../retry.log | tee ../reports/failure.txt; exit 1; }
+          }
+      - name: Validate fresh images, versions and package manifest
+        run: |
+          set -euo pipefail
+          out=owrt/bin/targets/siflower/sf19a2890
+          prefix=openwrt-siflower-sf19a2890-glinet_gl-sft1200
+          manifest="$out/$prefix.manifest"
+          fac="$out/$prefix-squashfs-factory.img"
+          sys="$out/$prefix-squashfs-sysupgrade.tar"
+          test -s "$fac" && test -s "$sys" && test -s "$manifest" || exit 1
+          test "$(stat -c%s "$fac")" -lt 125829120
+          test "$(stat -c%s "$fac")" -gt 10485760
+          tar tf "$sys" | tee reports/sysupgrade-files.txt
+          kernel=$(grep -E '^sysupgrade-[^/]+/kernel$' reports/sysupgrade-files.txt)
+          tar xOf "$sys" "$kernel" > kernel.bin
+          test -s kernel.bin && test "$(stat -c%s kernel.bin)" -le 3145728 || exit 1
+          awk '{print $1}' "$manifest" > reports/names.txt
+          while read -r pkg; do
+            grep -Fxq "$pkg" reports/names.txt || { echo "::error::Absent in final image: $pkg"; exit 1; }
+          done < reports/required.txt
+          grep -F 'luci-app-passwall - 26.12.26' "$manifest"
+          grep -F 'xray-core - 26.12.22' "$manifest"
+          grep -F 'kernel - 6.12.112' "$manifest"
+          mkdir firmware
+          cp "$fac" "$sys" "$manifest" reports/revisions.txt reports/xray.txt reports/required.txt reports/Xray-LICENSE.txt firmware/
+          cp "$out"/config.buildinfo "$out"/version.buildinfo firmware/
+          cd firmware
+          sha256sum -- * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Deliver only validated Opal build
+        uses: actions/upload-artifact@v7
+        with:
+          name: Opal-25.12-PassWall-26.12.26
+          path: firmware/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: Compile diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Opal-diagnostics
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 7
